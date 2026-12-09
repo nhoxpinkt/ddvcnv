@@ -536,38 +536,44 @@
       const AudioSys = {
         ctx: null, master: null, muted: false, musicTimer: null, musicStep: 0,
         ensure() {
-          if (!this.ctx) {
-            const AC = window.AudioContext || window.webkitAudioContext;
-            if (!AC) return false;
-            this.ctx = new AC();
-            this.master = this.ctx.createGain();
-            this.master.gain.value = 0.5;
-            this.master.connect(this.ctx.destination);
-          }
-          if (this.ctx.state === "suspended") this.ctx.resume();
+          try {
+            if (!this.ctx) {
+              const AC = window.AudioContext || window.webkitAudioContext;
+              if (!AC) return false;
+              this.ctx = new AC();
+              this.master = this.ctx.createGain();
+              this.master.gain.value = 0.5;
+              this.master.connect(this.ctx.destination);
+            }
+            if (this.ctx.state === "suspended") this.ctx.resume();
+          } catch (e) { return false; } // lỗi âm thanh không bao giờ được chặn game
           return true;
         },
         tone(freq, t0, dur, type, vol, slideTo) {
           if (!this.ensure() || this.muted) return;
-          const c = this.ctx, o = c.createOscillator(), g = c.createGain();
-          o.type = type || "sine"; o.frequency.setValueAtTime(freq, c.currentTime + t0);
-          if (slideTo) o.frequency.exponentialRampToValueAtTime(slideTo, c.currentTime + t0 + dur);
-          g.gain.setValueAtTime(0, c.currentTime + t0);
-          g.gain.linearRampToValueAtTime(vol, c.currentTime + t0 + 0.012);
-          g.gain.exponentialRampToValueAtTime(0.001, c.currentTime + t0 + dur);
-          o.connect(g); g.connect(this.master);
-          o.start(c.currentTime + t0); o.stop(c.currentTime + t0 + dur + 0.05);
+          try {
+            const c = this.ctx, o = c.createOscillator(), g = c.createGain();
+            o.type = type || "sine"; o.frequency.setValueAtTime(freq, c.currentTime + t0);
+            if (slideTo) o.frequency.exponentialRampToValueAtTime(slideTo, c.currentTime + t0 + dur);
+            g.gain.setValueAtTime(0, c.currentTime + t0);
+            g.gain.linearRampToValueAtTime(vol, c.currentTime + t0 + 0.012);
+            g.gain.exponentialRampToValueAtTime(0.001, c.currentTime + t0 + dur);
+            o.connect(g); g.connect(this.master);
+            o.start(c.currentTime + t0); o.stop(c.currentTime + t0 + dur + 0.05);
+          } catch (e) { /* bỏ qua tiếng lỗi */ }
         },
         noise(t0, dur, vol, freq) {
           if (!this.ensure() || this.muted) return;
-          const c = this.ctx, len = Math.max(1, Math.floor(c.sampleRate * dur));
-          const buf = c.createBuffer(1, len, c.sampleRate), ch = buf.getChannelData(0);
-          for (let i = 0; i < len; i++) ch[i] = (Math.random() * 2 - 1) * (1 - i / len);
-          const src = c.createBufferSource(); src.buffer = buf;
-          const f = c.createBiquadFilter(); f.type = "bandpass"; f.frequency.value = freq || 900; f.Q.value = 0.8;
-          const g = c.createGain(); g.gain.value = vol;
-          src.connect(f); f.connect(g); g.connect(this.master);
-          src.start(c.currentTime + t0);
+          try {
+            const c = this.ctx, len = Math.max(1, Math.floor(c.sampleRate * dur));
+            const buf = c.createBuffer(1, len, c.sampleRate), ch = buf.getChannelData(0);
+            for (let i = 0; i < len; i++) ch[i] = (Math.random() * 2 - 1) * (1 - i / len);
+            const src = c.createBufferSource(); src.buffer = buf;
+            const f = c.createBiquadFilter(); f.type = "bandpass"; f.frequency.value = freq || 900; f.Q.value = 0.8;
+            const g = c.createGain(); g.gain.value = vol;
+            src.connect(f); f.connect(g); g.connect(this.master);
+            src.start(c.currentTime + t0);
+          } catch (e) { /* bỏ qua tiếng lỗi */ }
         },
         step() { this.noise(0, 0.07, 0.10, 500 + Math.random() * 250); },
         jump() { this.tone(300, 0, 0.28, "sine", 0.22, 880); this.noise(0, 0.18, 0.06, 1600); },
@@ -834,6 +840,10 @@
       let gameRunning = false;
       let lastTs = 0;
       let homeAnim = null;
+      let countdown = null;        // { start, shown } trong lúc đếm ngược 3-2-1-GO
+      let cdTicker = null;         // interval dự phòng thúc đếm ngược
+      let cdWatchdog = null;       // timeout bảo hiểm: ép bắt đầu đua nếu đếm ngược kẹt
+      let loopActive = false;      // true khi đã có 1 vòng lặp game đang được hẹn giờ
 
       function showScreen(id) {
         $$(".screen").forEach(s => s.classList.toggle("active", s.id === id));
@@ -914,22 +924,56 @@
         teams.forEach(T => { updateHUD(T); });
         $("#tb-title").textContent = "🏁 " + set.name + " — " + set.questions.length + " chướng ngại vật";
         showScreen("screen-game");
-        // Đếm ngược 3-2-1-GO
+        // Đếm ngược 3-2-1-GO theo đồng hồ treo tường (performance.now), được thúc
+        // đồng thời bởi vòng lặp vẽ (rAF), một interval dự phòng và một watchdog:
+        // dù trình duyệt/máy chủ tĩnh bóp nghẹt timer hay rAF, ván đua vẫn bắt đầu.
         gameRunning = false;
+        stopCountdownTimers();
         const overlay = $("#countdown-overlay"), num = $("#countdown-num");
         overlay.classList.add("show");
-        let n = 3;
-        num.textContent = n; AudioSys.beep(false);
-        const iv = setInterval(() => {
-          n--;
-          if (n > 0) { num.textContent = n; AudioSys.beep(false); }
-          else if (n === 0) { num.textContent = "GO!"; AudioSys.countGo(); }
-          else {
-            clearInterval(iv); overlay.classList.remove("show");
-            gameRunning = true; lastTs = performance.now();
-            requestAnimationFrame(gameLoop);
-          }
-        }, 750);
+        countdown = { start: performance.now(), shown: 3 };
+        num.textContent = "3"; AudioSys.beep(false);
+        lastTs = performance.now();
+        cdTicker = setInterval(() => updateCountdown(performance.now(), false), 90);
+        cdWatchdog = setTimeout(() => finishCountdown(false), 3600);
+        scheduleLoop();
+      }
+
+      /* Hẹn vòng lặp game, chống chạy 2 vòng lặp song song */
+      function scheduleLoop() {
+        if (!loopActive) { loopActive = true; requestAnimationFrame(gameLoop); }
+      }
+      function stopCountdownTimers() {
+        if (cdTicker) { clearInterval(cdTicker); cdTicker = null; }
+        if (cdWatchdog) { clearTimeout(cdWatchdog); cdWatchdog = null; }
+      }
+      /* Cập nhật số đếm ngược theo thời gian đã trôi qua; gọi được từ cả rAF lẫn interval */
+      function updateCountdown(now, inLoop) {
+        if (!countdown) return;
+        if (!$("#screen-game").classList.contains("active")) { // đã về trang chủ giữa chừng
+          countdown = null; stopCountdownTimers();
+          $("#countdown-overlay").classList.remove("show");
+          return;
+        }
+        const el = now - countdown.start;
+        let val;
+        if (el < 750) val = 3;
+        else if (el < 1500) val = 2;
+        else if (el < 2250) val = 1;
+        else if (el < 3000) val = 0; // GO!
+        else { finishCountdown(inLoop); return; }
+        if (countdown.shown !== val) {
+          countdown.shown = val;
+          $("#countdown-num").textContent = val === 0 ? "GO!" : String(val);
+          if (val > 0) AudioSys.beep(false); else AudioSys.countGo();
+        }
+      }
+      function finishCountdown(inLoop) {
+        if (!countdown) return;
+        countdown = null; stopCountdownTimers();
+        $("#countdown-overlay").classList.remove("show");
+        gameRunning = true; lastTs = performance.now();
+        if (!inLoop) scheduleLoop();
       }
 
       function openQuestion(T) {
@@ -1039,10 +1083,21 @@
       }
 
       function gameLoop(ts) {
+        loopActive = false; // khung này chính là vòng lặp đã được hẹn
+        if (countdown) {
+          updateCountdown(ts, true);
+          if (countdown) {
+            // Trong lúc đếm ngược: vẽ các làn đứng yên ở vạch xuất phát
+            teams.forEach(T => { fitLaneCanvas(T); drawLane(T, ts / 1000); });
+            scheduleLoop();
+            return;
+          }
+        }
         if (!gameRunning && !teams.some(T => T.state === "done" || T.state === "out")) return;
         const dt = Math.min(0.05, (ts - lastTs) / 1000 || 0.016);
         lastTs = ts;
         const total = currentSet().questions.length;
+        try {
         teams.forEach(T => {
           fitLaneCanvas(T);
           if (T.state !== "done" && T.state !== "out") T.elapsed += dt;
@@ -1083,8 +1138,9 @@
           T.camX = Math.max(0, T.worldX - CHAR_SCREEN_X);
           drawLane(T, ts / 1000);
         });
+        } catch (e) { /* một khung hình lỗi không được phép làm đứng cả ván đua */ }
         if (gameRunning || teams.some(T => ["run", "jump", "stumble", "toFinish"].includes(T.state))) {
-          requestAnimationFrame(gameLoop);
+          scheduleLoop();
         } else if (teams.length && teams.every(T => T.state === "done" || T.state === "out")) {
           // vẽ thêm vài khung ăn mừng rồi dừng
           teams.forEach(T => drawLane(T, ts / 1000));
@@ -1215,6 +1271,8 @@
       /* ---------------- Nút điều hướng ---------------- */
       function goHome() {
         gameRunning = false;
+        countdown = null; stopCountdownTimers();
+        $("#countdown-overlay").classList.remove("show");
         AudioSys.stopMusic();
         cancelAnimationFrame(confettiAnim);
         teams.forEach(T => closeQuestion(T));
@@ -1367,20 +1425,27 @@
             if (!q) q = line.replace(/^câu\s*\d+\s*[:\.]\s*/i, "").trim();
             else q += " " + line;
           });
-          // Trường hợp đáp án nằm chung 1 dòng (xuất từ Excel/Word): tách tiếp
+          // Trường hợp đáp án nằm chung 1 dòng (xuất từ Excel/Word): quét vị trí các nhãn A. B. C. D.
+          // (tránh dùng regex lookbehind vì Safari/iOS cũ không hỗ trợ, sẽ làm chết toàn bộ script)
           if (ans.some(a => a === null) && lines.length) {
             const joined = lines.join(" ");
-            const parts = joined.split(/(?<![A-Za-zÀ-ỹ])([A-D])\s*[.\)]\s*/);
-            // parts: [trước, ký tự, nội dung, ký tự, nội dung...]
-            if (parts.length >= 9) {
-              q = parts[0].replace(/^câu\s*\d+\s*[:\.]\s*/i, "").trim();
-              for (let k = 1; k + 1 < parts.length; k += 2) {
-                const idx = LETTERS.indexOf(parts[k].toUpperCase());
-                let val = parts[k + 1].trim();
+            const re = /([A-D])\s*[.\)]\s*/g;
+            const marks = [];
+            let m;
+            while ((m = re.exec(joined)) !== null) {
+              const prev = m.index === 0 ? "" : joined.charAt(m.index - 1);
+              if (prev && /[A-Za-zÀ-ỹ]/.test(prev)) continue; // chữ cái nằm giữa một từ, không phải nhãn đáp án
+              marks.push({ letter: m[1], start: m.index, end: m.index + m[0].length });
+            }
+            if (marks.length >= 4) {
+              q = joined.slice(0, marks[0].start).replace(/^câu\s*\d+\s*[:\.]\s*/i, "").trim();
+              marks.forEach((mk, k) => {
+                const idx = LETTERS.indexOf(mk.letter);
+                let val = joined.slice(mk.end, k + 1 < marks.length ? marks[k + 1].start : joined.length).trim();
                 const dm = val.match(/^(.*?)\s*đáp án\s*[:\-]\s*([A-Da-d])\s*$/i);
                 if (dm) { val = dm[1].trim(); correct = LETTERS.indexOf(dm[2].toUpperCase()); }
-                if (idx >= 0) ans[idx] = val;
-              }
+                if (idx >= 0 && val) ans[idx] = val;
+              });
             }
           }
           if (q && ans.every(a => a) && correct >= 0) out.push({ q, a: ans, c: correct });
